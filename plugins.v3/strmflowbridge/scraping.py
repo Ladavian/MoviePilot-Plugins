@@ -18,10 +18,18 @@ def map_scrape_path(source, source_root, target_root, item_type):
     relative = raw.relative_to(root)
     if not relative.parts:
         raise ValueError('不允许把整个媒体根目录作为单个刮削任务')
-    target_base = Path(target_root).resolve(strict=True)
+    if not Path(target_root).is_absolute():
+        raise ValueError('MP STRM 根目录必须填写容器内的绝对路径')
+    try:
+        target_base = Path(target_root).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise ValueError(f'MP 找不到共享根目录 {target_root}，请检查容器挂载和插件映射') from error
     if target_base == Path('/') or not target_base.is_dir():
         raise ValueError('MP STRM 根目录无效')
-    target = target_base.joinpath(*relative.parts).resolve(strict=True)
+    try:
+        target = target_base.joinpath(*relative.parts).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise ValueError(f'MP 的共享根目录存在，但没有找到 {relative}，请检查两侧是否指向同一媒体目录') from error
     target.relative_to(target_base)
     if target == target_base:
         raise ValueError('刮削目标不能是整个媒体根目录')
@@ -84,7 +92,7 @@ class MoviePilotScrapeMixin:
             raise ValueError('StrmFlow 地址或联动密钥无效')
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
         req = urllib.request.Request(self._url + '/api/integrations/moviepilot/scrape' + route, data=body,
-                                     headers={'X-StrmFlow-Token': self._token, 'Content-Type': 'application/json'})
+                                     headers={'X-StrmFlow-Token': self._token, 'Content-Type': 'application/json', 'X-StrmFlow-Scrape-Check': '1'})
         with urllib.request.build_opener(_ScrapeNoRedirect).open(req, timeout=15) as response:
             raw = response.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
@@ -135,7 +143,16 @@ class MoviePilotScrapeMixin:
                     # 先让主程序确认任务仍有效，再执行任何写入。
                     self._scrape_http('/result', {'job_id': job_id, 'id': key, 'state': 'running'})
                     try:
-                        ok, message = scrape_with_moviepilot(item, self._config.get('sf_scrape_root', ''), self._config.get('mp_scrape_root', ''))
+                        source_root = self._config.get('sf_scrape_root', '')
+                        target_root = self._config.get('mp_scrape_root', '')
+                        if item.get('check_only') is True:
+                            path = map_scrape_path(item['path'], source_root, target_root, 'file')
+                            with path.open('rb') as stream:
+                                if not stream.read(1):
+                                    raise ValueError('STRM 文件为空')
+                            ok, message = True, f'MP 可读取 STRM，且目录可写：{path}'
+                        else:
+                            ok, message = scrape_with_moviepilot(item, source_root, target_root)
                     except Exception as error:
                         ok, message = False, str(error)[:300]
                     receipt = {'job_id': job_id, 'id': key, 'state': 'success' if ok else 'failed', 'message': message}
@@ -149,7 +166,7 @@ class MoviePilotScrapeMixin:
                         while len(records) > 1000:
                             records.pop(next(iter(records)))
                         self.save_data('bridge_state', self._state)
-                    self._record_communication('影视刮削', ok, f"{item.get('title', '媒体')} · {message}")
+                    self._record_communication('路径自检' if item.get('check_only') is True else '影视刮削', ok, f"{item.get('title', '媒体')} · {message}")
                 self._scrape_http('/result', receipt)
                 processed = True
         except Exception as error:

@@ -2,6 +2,7 @@
 import json
 import hashlib
 from copy import deepcopy
+from datetime import date, timedelta
 from pathlib import Path
 import threading
 import time
@@ -31,7 +32,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
     plugin_name = 'StrmFlow 联动'
     plugin_desc = '上传通知、订阅联动与逐集去重、共享 STRM 目录刮削（MoviePilot V3）'
     plugin_icon = 'https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/strmflow.png'
-    plugin_version = '1.0.14'
+    plugin_version = '1.0.15'
     plugin_author = 'Ladavian'
     author_url = 'https://github.com/Ladavian'
     plugin_config_prefix = 'strmflowbridge_'
@@ -574,10 +575,107 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         return [{'component':'VForm','content':[{'component':'VRow','content':content}]}],defaults
 
     def get_page(self):
-        """Show active feature selection and durable pending work without secrets."""
-        labels={'notify_upload':'上传通知','sync_subscriptions':'订阅同步','mp_to_strmflow':'MP → StrmFlow','strmflow_to_mp':'StrmFlow → MP','complete_subscriptions':'订阅自动完成'}
-        active='、'.join(label for key,label in labels.items() if self._feature(key))
-        text=('已启用：'+active if active else '当前未启用联动功能')+f"。待发通知 {len(self._state.get('outbox',{}))} 条。最近入库事件：{self._last_transfer}；最近上传触发确认：{self._last_upload_ack or '暂无'}；库存回执：{self._state.get('last_inventory_ack') or '暂无'}；待回执 {len(self._state.get('pending_acks', []))} 条。"
-        rows=deepcopy(self._state.get('communications',[]))
-        history=[{'component':'VCard','props':{'variant':'outlined','class':'mb-2'},'content':[{'component':'VCardText','text':f"{row['at']} · {row['action']} · {'成功' if row['ok'] else '失败'}\n{row['detail']}"}]} for row in reversed(rows[-30:])]
-        return [{'component':'VAlert','props':{'type':'info','variant':'tonal','text':text}}, {'component':'VAlert','props':{'type':'warning' if self._last_error else 'info','variant':'tonal','text':self._last_error or (f'最近通信成功：{self._last_exchange}；可同步订阅 {self._subscription_count} 条' if self._last_exchange else '尚无成功通信记录。订阅对账每 30 分钟补偿；相关事件即时触发执行，上传通知在收到成功入库事件后执行。')}}]+history
+        """Render bounded communication metrics and current subscriptions."""
+        def node(component, content=None, text=None, **props):
+            result = {'component': component}
+            if props:
+                result['props'] = props
+            if content is not None:
+                result['content'] = content
+            if text is not None:
+                result['text'] = text
+            return result
+
+        def card(title, content, **props):
+            return node('VCard', [node('VCardTitle', text=title), node('VCardText', content)], variant='outlined', **props)
+
+        def col(content, **props):
+            return node('VCol', content, cols=12, **props)
+
+        labels = {
+            'notify_upload': '上传通知', 'sync_subscriptions': '订阅同步',
+            'mp_to_strmflow': 'MP 入库同步', 'strmflow_to_mp': 'StrmFlow 入库同步',
+            'complete_subscriptions': '订阅自动完成', 'scrape_metadata': 'STRM 刮削',
+        }
+        with self._lock:
+            rows = deepcopy(self._state.get('communications', []))
+            pending_upload = sum(bool(item.get('paths') or item.get('upload_ready'))
+                                 for item in self._state.get('outbox', {}).values())
+            pending_acks = len(self._state.get('pending_acks', []))
+            last_inventory = self._state.get('last_inventory_ack')
+
+        try:
+            subscriptions = self._subscriptions() if self._feature('sync_subscriptions') else []
+            subscription_error = False
+        except Exception:
+            subscriptions, subscription_error = [], True
+
+        stats = [('待发上传通知', pending_upload), ('待确认库存回执', pending_acks),
+                 ('可同步订阅', '—' if subscription_error else len(subscriptions))]
+        summary = node('VRow', [col([card(label, [node('div', text=str(value), **{'class': 'text-h4 font-weight-bold'})])],
+                                     sm=4) for label, value in stats])
+        active = [node('VChip', text=label, color='primary', variant='tonal', size='small', **{'class': 'mr-2 mb-2'})
+                  for key, label in labels.items() if self._feature(key)]
+        times = [('最近通信成功', self._last_exchange), ('最近入库', self._last_transfer),
+                 ('上传确认', self._last_upload_ack), ('库存回执', last_inventory)]
+        status = active or [node('div', text='联动未启用')]
+        status.extend(node('div', text=f'{label} · {stamp or "暂无"}', **{'class': 'mt-2'}) for label, stamp in times)
+
+        days = [(date.today() - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
+        counts = {day: [0, 0] for day in days}
+        for row in rows:
+            day = str(row.get('at', ''))[:10]
+            if day in counts:
+                counts[day][0 if row.get('ok') else 1] += 1
+        peak = max(1, *(sum(count) for count in counts.values()))
+        trend = [node('div', text='最近 7 天 · 基于最近 100 条通信记录', **{'class': 'text-caption mb-3'})]
+        for day, (ok, failed) in counts.items():
+            trend.extend([
+                node('div', text=f'{day[5:]} · {ok} 成功 / {failed} 失败', **{'class': 'text-caption mt-2'}),
+                node('div', [node('div', style=f'width:{ok / peak:.2%}', **{'class': 'bg-success'}),
+                             node('div', style=f'width:{failed / peak:.2%}', **{'class': 'bg-error'})],
+                     style='height:8px', **{'class': 'd-flex rounded-pill overflow-hidden bg-surface-variant'}),
+            ])
+        overview = node('VRow', [col([card('联动状态', status)], md=5), col([card('通信趋势', trend)], md=7)])
+        page = [summary, overview]
+        if self._last_error:
+            page.append(node('VAlert', type='warning', variant='tonal', text=self._last_error, **{'class': 'my-3'}))
+
+        posters = []
+        for sub in subscriptions[:8]:
+            poster = sub.get('poster_path', '')
+            if poster.startswith('/') and not poster.startswith('//'):
+                poster = 'https://image.tmdb.org/t/p/w342' + poster
+            try:
+                parsed = urllib.parse.urlsplit(poster)
+            except ValueError:
+                parsed = urllib.parse.urlsplit('')
+            image = node('VImg', src=poster, aspectRatio=2 / 3, cover=True, alt=sub['title']) if (
+                parsed.scheme == 'https' and parsed.netloc == 'image.tmdb.org' and not parsed.query and not parsed.fragment
+            ) else node('div', text='暂无海报', style='aspect-ratio:2/3',
+                        **{'class': 'd-flex align-center justify-center text-caption bg-surface-variant'})
+            kind = '电影' if sub['media_type'] == 'movie' else (f"第 {sub['season']} 季" if sub['season'] else '剧集')
+            posters.append(node('VCol', [node('VCard', [image, node('VCardText', [
+                node('div', text=sub['title'], title=sub['title'], **{'class': 'text-truncate font-weight-medium'}),
+                node('div', text=' · '.join(filter(None, [kind, sub['year']])), **{'class': 'text-caption'}),
+            ])], variant='tonal')], cols=6, sm=4, md=3, lg=2))
+        empty_subs = '暂时无法读取 MoviePilot 订阅' if subscription_error else '暂无可展示的同步订阅'
+        if self._feature('sync_subscriptions'):
+            page.append(card('同步订阅', [node('VRow', posters)] if posters else [node('div', text=empty_subs)],
+                             **{'class': 'my-4'}))
+
+        history = []
+        for row in reversed(rows[-30:]):
+            history.append(node('VListItem', [
+                node('div', [
+                    node('VChip', text='成功' if row.get('ok') else '失败', color='success' if row.get('ok') else 'error',
+                         size='x-small', variant='tonal', **{'class': 'mr-2'}),
+                    node('span', text=row.get('action', '通信'), **{'class': 'font-weight-medium mr-3'}),
+                    node('span', text=row.get('at', ''), **{'class': 'text-caption'}),
+                ], **{'class': 'd-flex flex-wrap align-center mb-1'}),
+                node('div', text=row.get('detail', ''), style='overflow-wrap:anywhere', **{'class': 'text-body-2'}),
+            ], **{'class': 'py-2 border-b'}))
+        page.append(card('最近通信', [node('VList', history, density='compact')] if history else [
+            node('div', text='暂无通信记录')
+        ], **{'class': 'my-4'}))
+        return page
