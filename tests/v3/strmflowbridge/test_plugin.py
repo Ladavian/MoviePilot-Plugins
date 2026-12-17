@@ -368,3 +368,50 @@ class ScrapeUpgradeTests(unittest.TestCase):
         with patch.object(sys.modules['app.sdk.scheduler'],'add_plugin_once_job',side_effect=lambda *a,**k:calls.append((a,k)) or True):
             plugin._schedule_scrape();plugin._schedule_scrape()
         self.assertEqual(len(calls),1)
+
+
+class PresentationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.plugin_class = load_plugin()
+
+    def setUp(self):
+        self.plugin = self.plugin_class()
+        self.plugin.init_plugin({**dict.fromkeys(self.plugin.FEATURES, False), 'enabled': True, 'notify_upload': True, 'sync_subscriptions': True})
+        self.plugin._subscriptions = lambda: []
+
+    def page(self):
+        import json
+        return json.dumps(self.plugin.get_page(), ensure_ascii=False)
+
+    def test_conditional_form_keeps_secret_out_of_schema(self):
+        self.plugin._token = 'private-test-value'
+        form, defaults = self.plugin.get_form()
+        self.assertNotIn(self.plugin._token, str((form, defaults)))
+        for field in ('scrape_metadata', 'strmflow_to_mp', 'notify_upload'):
+            self.assertIn('model.' + field, str(form))
+        self.assertIn('待配置地址与密钥', self.page())
+
+    def test_communication_groups_are_display_only(self):
+        rows = [dict(at='2026-12-17 01:00:00', action='收到通知', detail='已处理', ok=True)] * 2
+        self.plugin._state['communications'] = rows
+        self.assertIn('收到通知 × 2', self.page())
+        self.assertNotIn('repeat', rows[0])
+        self.assertEqual(len(rows), 2)
+
+    def test_subscription_cover_host_and_fallback(self):
+        self.plugin._subscriptions = lambda: [
+            dict(title='剧集', media_type='tv', season=1, poster_path='/test.jpg'),
+            dict(title='电影', media_type='movie', season=0, poster_path='https://example.test/secret')]
+        page = self.page()
+        self.assertIn('https://image.tmdb.org/t/p/w342/test.jpg', page)
+        self.assertNotIn('example.test', page)
+        self.assertIn('电影', page)
+
+    def test_show_pending_upload_and_subscription_read_error(self):
+        self.plugin._state['outbox'] = {'id': {'paths': ['/private/movie.mkv']}}
+        self.plugin._subscriptions = lambda: 1 / 0
+        page = self.page()
+        self.assertIn('1 条上传通知', page)
+        self.assertIn('订阅读取失败', page)
+        self.assertNotIn('/private/', page)

@@ -1,8 +1,12 @@
 # StrmFlow × MoviePilot V3
 
-这是 StrmFlow 的 MoviePilot V3 配套插件，使用稳定 SDK、公开订阅 Oper 和公开 SubscribeChain。本插件支持 MoviePilot **V3**，版本 1.0.13。源码位于仓库根目录 `plugins.v3/strmflowbridge`，市场索引为根目录 `package.v3.json`。这是独立公开项目，StrmFlow 主程序继续保存在私有仓库中。仓库不包含任何用户的密钥、站点配置或媒体数据。
+这是 StrmFlow 的 MoviePilot V3 配套插件，使用稳定 SDK、公开订阅 Oper 和公开 SubscribeChain。本插件支持 MoviePilot **V3**，版本 1.0.17。源码位于仓库根目录 `plugins.v3/strmflowbridge`，市场索引为根目录 `package.v3.json`。这是独立公开项目，StrmFlow 主程序继续保存在私有仓库中。仓库不包含任何用户的密钥、站点配置或媒体数据。
 
 使用 StrmFlow 联动协议 v1。插件版本与 StrmFlow 版本分别维护。
+
+## 查看联动状态
+
+在插件设置中按发送和接收方向开启功能。勾选「接收 STRM 刮削任务」后再填写共享目录。数据页显示事件连接、待发通知、库存回执和近 7 天活动。图表及今日异常按最近 100 条记录统计。最近通信合并同日连续重复记录，可展开查看更早的记录。订阅最多展示 12 条，没有可用海报时使用紧凑片名列表。
 
 ## 什么时候通信
 

@@ -2,7 +2,7 @@
 import json
 import hashlib
 from copy import deepcopy
-from datetime import date, timedelta
+from . import presentation
 from pathlib import Path
 import threading
 import time
@@ -33,7 +33,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
     plugin_name = 'StrmFlow 联动'
     plugin_desc = '上传通知、订阅联动与逐集去重、共享 STRM 目录刮削（MoviePilot V3）'
     plugin_icon = 'https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/strmflow.png'
-    plugin_version = '1.0.16'
+    plugin_version = '1.0.17'
     plugin_author = 'Ladavian'
     author_url = 'https://github.com/Ladavian'
     plugin_config_prefix = 'strmflowbridge_'
@@ -222,9 +222,19 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             return result
         inventory=result.get('available',[])
         acquired=sum(1 for row in inventory if row.get('movie') or any(row.get('episodes',{}).values()))
-        download_notice=('；下载占用：'+('已接收' if result.get('downloading_accepted') else '主程序需更新')) if payload.get('downloading') else ''
-        upload=('已接收' if result.get('upload_accepted') else '未接收') if payload.get('upload_ready') or payload.get('paths') else '本次未发送'
-        self._record_communication('通信成功',True,f"同步订阅 {len(payload.get('subscriptions',[]))}；发送入库通知 {len(payload.get('completed',[]))}；查询媒体 {len(inventory)}，已入库 {acquired}；上传通知：{upload}{download_notice}")
+        notes = []
+        for key, name in [('subscriptions', '同步订阅'), ('removed', '取消订阅'), ('completed', '入库通知')]:
+            if payload.get(key):
+                notes.append(f'{name} {len(payload[key])} 条')
+        if payload.get('lookup'):
+            notes.append(f'核对 {len(inventory)} 部，已入库 {acquired} 部')
+        if payload.get('downloading'):
+            notes.append('下载占用已受理' if result.get('downloading_accepted') else '下载占用未受理')
+        if payload.get('upload_ready') or payload.get('paths'):
+            notes.append('上传通知已受理' if result.get('upload_accepted', True) else '上传通知未受理')
+        rejected = (bool(payload.get('downloading')) and not result.get('downloading_accepted')) or bool(result.get('upload_error')) or result.get('upload_accepted') is False
+        action = '通知未完全受理' if rejected else ('下载前核对' if payload.get('lookup_only') else '通信成功')
+        self._record_communication(action, not rejected, ' · '.join(notes) or '已完成联动核对')
         return result
 
     def _ack_inventory(self, result):
@@ -586,146 +596,23 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                 SubscribeChain().finish_subscribe_or_not(subscribe=sub,meta=meta,mediainfo=media,force=True)
 
     def get_form(self):
-        """Use explicit rows/cards, a master switch, and opt-in switches for every feature."""
-        def column(component,props,md=12):
-            return {'component':'VCol','props':{'cols':12,'md':md},'content':[{'component':component,'props':props}]}
-        def switch(model,label,hint):
-            return column('VSwitch',{'model':model,'label':label,'hint':hint,'persistent-hint':True,'inset':True,'color':'primary'})
-        def section(title,subtitle,children):
-            return {'component':'VCol','props':{'cols':12},'content':[{'component':'VCard','props':{'title':title,'subtitle':subtitle,'variant':'outlined','rounded':'lg'},'content':[{'component':'VCardText','content':[{'component':'VRow','content':children}]}]}]}
-        content=[
-            section('联动总开关','关闭时不执行任何通知、同步、去重或订阅写入。',[switch('enabled','启用插件总开关','启用总开关后，还需单独打开下面需要的功能。')]),
-            section('连接设置','地址与密钥可以先填写，功能开关默认全部关闭。',[
-                column('VTextField',{'model':'url','label':'StrmFlow 地址','placeholder':'http://NAS_IP:18766','variant':'outlined'},6),
-                column('VTextField',{'model':'token','label':'专用联动密钥','type':'password','autocomplete':'new-password','variant':'outlined'},6)]),
-            section('上传通知','仅通知主程序中已经配置好的上传任务。',[switch('notify_upload','硬链接完成后通知上传','主程序需绑定上传任务；未设置外部路径映射时仅唤醒绑定任务扫描。'),switch('test_upload_once','保存后测试一次上传触发','只扫描主程序已绑定目录，发送成功后自动关闭。')]),
-            section('STRM 刮削','只写共享 STRM 目录，按 MP 刮削策略生成 NFO 与图片。',[
-                switch('scrape_metadata','接收 StrmFlow 刮削任务','需同时打开主程序的 MoviePilot 刮削开关。'),
-                column('VTextField',{'model':'sf_scrape_root','label':'StrmFlow 中的 STRM 根目录','variant':'outlined'},6),
-                column('VTextField',{'model':'mp_scrape_root','label':'MP 中对应的 STRM 根目录','variant':'outlined'},6)]),
-            section('订阅同步','只同步需要交给 StrmFlow 搜索的订阅。',[switch('sync_subscriptions','将 MP 订阅同步到 StrmFlow','新增、修改和主动取消订阅时同步；关闭不会删除媒体。')]),
-            section('双向去重与完成','两个方向可以分别开启，自动完成订阅另行授权。',[
-                switch('mp_to_strmflow','同步 MP 下载与入库状态','下载提交暂时占用准确季集，成功入库后确认完成。'),
-                switch('strmflow_to_mp','采用 StrmFlow 状态进行 MP 去重','已入库与正在获取均核对；在途不提前完成订阅。'),
-                switch('complete_subscriptions','自动更新 MP 进度并完成订阅','需同时开启上一项；关闭时不修改 MP 订阅进度或完成状态。')])]
-        defaults={'enabled':False,'url':'','token':'','test_upload_once':False,'sf_scrape_root':'','mp_scrape_root':'',**{key:False for key in self.FEATURES}}
-        return [{'component':'VForm','content':[{'component':'VRow','content':content}]}],defaults
+        return presentation.settings(self.FEATURES)
 
     def get_page(self):
-        """Render bounded communication metrics and current subscriptions."""
-        def node(component, content=None, text=None, **props):
-            result = {'component': component}
-            if props:
-                result['props'] = props
-            if content is not None:
-                result['content'] = content
-            if text is not None:
-                result['text'] = text
-            return result
-
-        def card(title, content, **props):
-            return node('VCard', [node('VCardTitle', text=title), node('VCardText', content)], variant='outlined', **props)
-
-        def col(content, **props):
-            return node('VCol', content, cols=12, **props)
-
-        labels = {
-            'notify_upload': '上传通知', 'sync_subscriptions': '订阅同步',
-            'mp_to_strmflow': 'MP 入库同步', 'strmflow_to_mp': 'StrmFlow 入库同步',
-            'complete_subscriptions': '订阅自动完成', 'scrape_metadata': 'STRM 刮削',
-        }
         with self._lock:
-            rows = deepcopy(self._state.get('communications', []))
-            pending_upload = sum(bool(item.get('paths') or item.get('upload_ready'))
-                                 for item in self._state.get('outbox', {}).values())
-            pending_acks = len(self._state.get('pending_acks', []))
-            last_inventory = self._state.get('last_inventory_ack')
-
+            feature = {key: self._feature(key) for key in self.FEATURES}
+            rows = deepcopy(self._state.get('communications', [])[-100:])
+            pending = sum(bool(self._eligible(item)) for item in self._state['outbox'].values())
+            uploads = sum(bool(item.get('paths') or item.get('upload_ready'))
+                          for item in self._state['outbox'].values()) if feature['notify_upload'] else 0
+            acks = len(self._state.get('pending_acks', []))
+            listener = self._listener.status if self._listener else ''
+            times = [self._last_exchange, self._state.get('last_transfer'),
+                     self._last_upload_ack, self._state.get('last_inventory_ack')]
         try:
-            subscriptions = self._subscriptions() if self._feature('sync_subscriptions') else []
-            subscription_error = False
+            subs = self._subscriptions() if feature['sync_subscriptions'] else []
         except Exception:
-            subscriptions, subscription_error = [], True
-
-        stats = [('待发上传通知', pending_upload), ('待确认库存回执', pending_acks),
-                 ('可同步订阅', '—' if subscription_error else len(subscriptions))]
-        summary = node('VRow', [col([card(label, [node('div', text=str(value), **{'class': 'text-h4 font-weight-bold'})])],
-                                     sm=4) for label, value in stats])
-        active = [node('VChip', text=label, color='primary', variant='tonal', size='small', **{'class': 'mr-2 mb-2'})
-                  for key, label in labels.items() if self._feature(key)]
-        times = [('最近通信成功', self._last_exchange), ('最近入库', self._last_transfer),
-                 ('上传确认', self._last_upload_ack), ('库存回执', last_inventory)]
-        status = active or [node('div', text='联动未启用')]
-        status.extend(node('div', text=f'{label} · {stamp or "暂无"}', **{'class': 'mt-2'}) for label, stamp in times)
-
-        days = [(date.today() - timedelta(days=offset)).isoformat() for offset in range(6, -1, -1)]
-        counts = {day: [0, 0] for day in days}
-        for row in rows:
-            day = str(row.get('at', ''))[:10]
-            if day in counts:
-                counts[day][0 if row.get('ok') else 1] += 1
-        peak = max(1, *(sum(count) for count in counts.values()))
-        trend = [node('div', text='最近 7 天 · 基于最近 100 条通信记录', **{'class': 'text-caption mb-3'})]
-        for day, (ok, failed) in counts.items():
-            trend.extend([
-                node('div', text=f'{day[5:]} · {ok} 成功 / {failed} 失败', **{'class': 'text-caption mt-2'}),
-                node('div', [node('div', style=f'width:{ok / peak:.2%}', **{'class': 'bg-success'}),
-                             node('div', style=f'width:{failed / peak:.2%}', **{'class': 'bg-error'})],
-                     style='height:8px', **{'class': 'd-flex rounded-pill overflow-hidden bg-surface-variant'}),
-            ])
-        overview = node('VRow', [col([card('联动状态', status)], md=5), col([card('通信趋势', trend)], md=7)])
-        stream = self._listener.status if self._listener else ('请检查地址和密钥' if self._feature('strmflow_to_mp') or self._feature('scrape_metadata') else '当前功能无需接收推送')
-        flow = [node('div', text='反向事件 · ' + stream)]
-        if self._last_event:
-            flow.append(node('div', text='最近事件信号 · ' + self._last_event))
-        flow.append(node('div', text='每 30 分钟检查本地漏报，正常空闲时不交换订阅。'))
-        for flag, detail in [
-            ('sync_subscriptions','MP 新增、修改、删除订阅 → 同步到 StrmFlow'),
-            ('notify_upload','MP 整理成功 → 唤醒绑定上传任务，接收回执不代表已上传'),
-            ('mp_to_strmflow','MP 提交下载 → 暂占对应季集，入库成功后才标记完成'),
-            ('strmflow_to_mp','StrmFlow 媒体变化 → 刷新库存，MP 下载前再次核对'),
-            ('scrape_metadata','StrmFlow 提交刮削 → MP 领取任务并回传结果')]:
-            if self._feature(flag):
-                flow.append(node('div', text=detail, **{'class':'mt-2 text-body-2'}))
-        page = [card('事件联动流程', flow), summary, overview]
-        if self._last_error:
-            page.append(node('VAlert', type='warning', variant='tonal', text=self._last_error, **{'class': 'my-3'}))
-
-        posters = []
-        for sub in subscriptions[:8]:
-            poster = sub.get('poster_path', '')
-            if poster.startswith('/') and not poster.startswith('//'):
-                poster = 'https://image.tmdb.org/t/p/w342' + poster
-            try:
-                parsed = urllib.parse.urlsplit(poster)
-            except ValueError:
-                parsed = urllib.parse.urlsplit('')
-            image = node('VImg', src=poster, aspectRatio=2 / 3, cover=True, alt=sub['title']) if (
-                parsed.scheme == 'https' and parsed.netloc == 'image.tmdb.org' and not parsed.query and not parsed.fragment
-            ) else node('div', text='暂无海报', style='aspect-ratio:2/3',
-                        **{'class': 'd-flex align-center justify-center text-caption bg-surface-variant'})
-            kind = '电影' if sub['media_type'] == 'movie' else (f"第 {sub['season']} 季" if sub['season'] else '剧集')
-            posters.append(node('VCol', [node('VCard', [image, node('VCardText', [
-                node('div', text=sub['title'], title=sub['title'], **{'class': 'text-truncate font-weight-medium'}),
-                node('div', text=' · '.join(filter(None, [kind, sub['year']])), **{'class': 'text-caption'}),
-            ])], variant='tonal')], cols=6, sm=4, md=3, lg=2))
-        empty_subs = '暂时无法读取 MoviePilot 订阅' if subscription_error else '暂无可展示的同步订阅'
-        if self._feature('sync_subscriptions'):
-            page.append(card('同步订阅', [node('VRow', posters)] if posters else [node('div', text=empty_subs)],
-                             **{'class': 'my-4'}))
-
-        history = []
-        for row in reversed(rows[-30:]):
-            history.append(node('VListItem', [
-                node('div', [
-                    node('VChip', text='成功' if row.get('ok') else '失败', color='success' if row.get('ok') else 'error',
-                         size='x-small', variant='tonal', **{'class': 'mr-2'}),
-                    node('span', text=row.get('action', '通信'), **{'class': 'font-weight-medium mr-3'}),
-                    node('span', text=row.get('at', ''), **{'class': 'text-caption'}),
-                ], **{'class': 'd-flex flex-wrap align-center mb-1'}),
-                node('div', text=row.get('detail', ''), style='overflow-wrap:anywhere', **{'class': 'text-body-2'}),
-            ], **{'class': 'py-2 border-b'}))
-        page.append(card('最近通信', [node('VList', history, density='compact')] if history else [
-            node('div', text='暂无通信记录')
-        ], **{'class': 'my-4'}))
-        return page
+            subs = None
+        return presentation.dashboard(
+            self._enabled, bool(self._token and self._url), feature, rows, pending,
+            acks, listener, self._last_event, self._last_error, times, subs, uploads)
