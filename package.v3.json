@@ -2,11 +2,12 @@
   "StrmFlowBridge": {
     "name": "StrmFlow 联动",
     "description": "MoviePilot V3：上传通知、订阅同步与逐集去重、STRM 共享目录刮削",
-    "version": "1.0.15",
+    "version": "1.0.16",
     "icon": "https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/strmflow.png",
     "author": "Ladavian",
     "level": 1,
     "history": {
+      "v1.0.16": "事件推送、下载提交前逐集核对、刮削独立调度、联动流程与连接状态",
       "v1.0.15": "支持从 StrmFlow 只读自检共享 STRM 路径",
       "v1.0.14": "MP 待定状态不再暂停 StrmFlow；明确删除同步移除镜像订阅，保留独立订阅与其他季订阅",
       "v1.0.13": "新增 STRM 共享目录映射及 MP 原生刮削，独立开关、持久回执和重复任务去重",

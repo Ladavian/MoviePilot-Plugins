@@ -40,7 +40,7 @@ def load_plugin():
     module('app.sdk.logging',logger=types.SimpleNamespace(warning=lambda *_:None,info=lambda *_:None))
     module('app.sdk.media',MetaInfo=lambda name:types.SimpleNamespace(name=name),MetaInfoPath=lambda name:None,MediaInfo=lambda **kw:types.SimpleNamespace(**kw))
     module('app.sdk.scheduler',add_plugin_once_job=lambda *a,**kw:True,remove_plugin_once_job=lambda *a:None)
-    module('app.schemas');module('app.schemas.types',EventType=types.SimpleNamespace(DownloadAdded='download_added',TransferComplete='transfer',SubscribeAdded='added',SubscribeModified='modified',SubscribeDeleted='deleted'),ChainEventType=types.SimpleNamespace(ResourceSelection='selection',ResourceDownload='download'),MediaType=types.SimpleNamespace(MOVIE='电影',TV='电视剧'))
+    module('app.schemas');module('app.schemas.types',EventType=types.SimpleNamespace(DownloadAdded='download_added',TransferComplete='transfer',SubscribeAdded='added',SubscribeModified='modified',SubscribeDeleted='deleted'),ChainEventType=types.SimpleNamespace(ResourceSelection='selection',ResourceSubmit='submit',ResourceDownload='download'),MediaType=types.SimpleNamespace(MOVIE='电影',TV='电视剧'))
     module('app.db');module('app.db.oper');module('app.db.oper.subscribe',SubscribeOper=Oper)
     module('app.chain');module('app.chain.subscribe',SubscribeChain=Chain)
     module('apscheduler');module('apscheduler.triggers');module('apscheduler.triggers.cron',CronTrigger=lambda **kw:kw)
@@ -210,39 +210,70 @@ class EventDrivenTests(ControlsTests):
         self.assertEqual(len(jobs),1)
         self.assertEqual(jobs[0]['trigger'],{'minute':'*/30','second':0})
 
-    def test_reverse_feature_has_event_wait_and_low_frequency_compensation(self):
+    def test_idle_recovery_does_not_exchange(self):
         plugin=self.configured(strmflow_to_mp=True)
         jobs=plugin.get_service()
-        self.assertEqual(len(jobs),2)
-        self.assertTrue(any(j['trigger']=={'minute':'*/30','second':0} for j in jobs))
-        self.assertTrue(any(j['func']==plugin.wait_for_changes for j in jobs))
+        self.assertEqual([j['func'] for j in jobs],[plugin.recover])
+        plugin._dirty=False
+        plugin._schedule_refresh=lambda *a: self.fail("idle job")
+        plugin.recover()
 
-    def test_idle_wait_does_not_exchange_subscriptions(self):
-        import json
-        from unittest.mock import patch
+    def test_stream_ignores_keepalive_and_repeats(self):
+        import io
         plugin=self.configured(strmflow_to_mp=True)
-        plugin._url='http://example.test';plugin._token='x'*64;plugin._watch_revision='boot-1'
-        plugin.refresh=lambda:self.fail('idle wait performed exchange')
-        response=types.SimpleNamespace(read=lambda *_:json.dumps({'protocol':1,'revision':'boot-1','changed':False}).encode())
-        class Opened:
-            def __enter__(self):return response
-            def __exit__(self,*_):return False
-        opener=types.SimpleNamespace(open=lambda *a,**k:Opened())
-        with patch('urllib.request.build_opener',return_value=opener):plugin.wait_for_changes()
-        self.assertEqual(plugin._state['communications'],[])
+        listener=sys.modules[plugin.__module__].ChangeListener('http://localhost','token',plugin._on_change)
+        plugin._listener=listener
+        calls=[]
+        plugin._schedule_refresh=lambda *a:calls.append(a)
+        listener.consume(io.BytesIO(b": keepalive\n\ndata: rev1\n\ndata: rev1\n\ndata: rev2\n\n"))
+        self.assertEqual(len(calls),2)
+        plugin.stop_service()
+        listener.notify("rev3")
+        self.assertEqual(len(calls),2)
 
-    def test_media_change_triggers_exchange(self):
-        import json
+    def test_scrape_without_subscription_or_upload(self):
+        plugin=self.configured(scrape_metadata=True)
+        calls=[]
+        plugin._schedule_scrape=lambda:calls.append(True)
+        plugin._request=lambda *a:self.fail("unexpected inventory")
+        plugin.refresh()
+        self.assertEqual(calls,[True])
+
+    def test_retry_does_not_hold_back_new_event(self):
         from unittest.mock import patch
+        plugin=self.configured(notify_upload=True)
+        plugin._refresh_scheduled=False
+        with patch.object(sys.modules[plugin.__module__].scheduler_sdk,'add_plugin_once_job',return_value=True) as job:
+            plugin._schedule_refresh('retry',300)
+            plugin._queue_upload_ready()
+            plugin._schedule_refresh('burst')
+            self.assertEqual([c.kwargs['delay_seconds'] for c in job.call_args_list],[300,1])
+
+    def test_submit_checks_only_requested_episodes(self):
         plugin=self.configured(strmflow_to_mp=True)
-        plugin._url='http://example.test';plugin._token='x'*64;calls=[]
-        plugin.refresh=lambda:calls.append('refresh')
-        response=types.SimpleNamespace(read=lambda *_:json.dumps({'protocol':1,'revision':'boot-2','changed':True}).encode())
-        class Opened:
-            def __enter__(self):return response
-            def __exit__(self,*_):return False
-        with patch('urllib.request.build_opener',return_value=types.SimpleNamespace(open=lambda *a,**k:Opened())):plugin.wait_for_changes()
-        self.assertEqual(calls,['refresh']);self.assertEqual(plugin._watch_revision,'boot-2')
+        plugin._request=lambda *a,**kw:dict(available=[dict(tmdb_id=42,media_type='tv',episodes={'1':[2]})])
+        context={'media_info':{'tmdb_id':42,'type':'tv'},'meta_info':{'season_list':[1],'episode_list':[1,2,3]}}
+        for eps,blocked in [({2},True),({1},False),({1,2},False)]:
+            data=dict(context=context,episodes=eps)
+            plugin.before_submit(types.SimpleNamespace(event_data=data))
+            self.assertEqual(bool(data.get('cancel')),blocked)
+
+    def test_subscription_only_failure_is_retried(self):
+        plugin=self.configured(sync_subscriptions=True)
+        plugin._request=lambda *a:(_ for _ in ()).throw(OSError())
+        jobs=[]
+        plugin._schedule_refresh=lambda *a:jobs.append(a)
+        plugin.refresh()
+        self.assertEqual(jobs[0][1],15)
+
+    def test_change_does_not_resend_unchanged_subscriptions(self):
+        plugin=self.configured(sync_subscriptions=True,strmflow_to_mp=True)
+        requests=[]
+        plugin._request=lambda body,**k:(requests.append(body) or dict(available=[]))
+        plugin.refresh()
+        plugin.refresh()
+        self.assertIn('subscriptions',requests[0])
+        self.assertNotIn('subscriptions',requests[1])
 
 class UploadSchedulingRegressionTests(unittest.TestCase):
     def test_busy_exchange_does_not_leave_scheduled_flag_stuck(self):

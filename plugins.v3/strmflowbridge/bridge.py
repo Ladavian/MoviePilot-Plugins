@@ -57,7 +57,7 @@ def episode_scope(meta):
     return (seasons[0], episodes) if len(seasons) == 1 and seasons[0] >= 0 else (None, [])
 
 
-def remaining_context(context, available):
+def remaining_context(context, available, selected=None):
     """Filter already acquired files, retaining an exact allowed-episode set for packs."""
     media = field(context,'media_info') or field(context,'mediainfo')
     meta = field(context,'meta_info') or field(context,'meta')
@@ -72,6 +72,13 @@ def remaining_context(context, available):
     season, episodes = episode_scope(meta)
     if season is None:
         return context
+    if selected:
+        try:
+            episodes = [int(e) for e in selected]
+            if any(e < 1 or e > 100000 for e in episodes):
+                return context
+        except (TypeError, ValueError):
+            return context
     if not episodes:
         # Full-season packs may have a known season list in the typed media snapshot.
         seasons = field(media, 'seasons', {}) or {}

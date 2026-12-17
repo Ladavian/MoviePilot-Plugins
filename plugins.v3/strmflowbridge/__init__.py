@@ -18,6 +18,7 @@ from app.sdk import scheduler as scheduler_sdk
 from app.schemas.types import EventType, ChainEventType, MediaType
 from app.db.oper.subscribe import SubscribeOper
 from .scraping import MoviePilotScrapeMixin
+from .events import ChangeListener
 from .bridge import field, write, value, identity, episode_scope, remaining_context, transfer_paths, download_inventory
 
 
@@ -32,7 +33,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
     plugin_name = 'StrmFlow 联动'
     plugin_desc = '上传通知、订阅联动与逐集去重、共享 STRM 目录刮削（MoviePilot V3）'
     plugin_icon = 'https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/strmflow.png'
-    plugin_version = '1.0.15'
+    plugin_version = '1.0.16'
     plugin_author = 'Ladavian'
     author_url = 'https://github.com/Ladavian'
     plugin_config_prefix = 'strmflowbridge_'
@@ -43,6 +44,14 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
 
     def init_plugin(self, config=None):
         """Load configuration and durable pending events; no credentials are logged."""
+        if getattr(self, '_listener', None):
+            self._listener.close()
+        self._listener = None
+        self._refresh_delay = 0
+        self._dirty = False
+        self._last_event = None
+        self._initial_sync = True
+        self._scrape_scheduled = False
         self._lock = threading.RLock()
         self._exchange_lock = threading.Lock()
         self._scrape_lock = threading.Lock()
@@ -70,9 +79,6 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         self._last_upload_ack = self._state.get('last_upload_ack') or ''
         self._retry_attempts = 0
         self._refresh_scheduled = False
-        self._watch_revision = ''
-        self._watch_lock = threading.Lock()
-        self._watch_supported = True
         if self._config.get('test_upload_once'):
             self._config['test_upload_once']=False
             self.update_config(self._config)
@@ -82,17 +88,59 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                 self._last_error='测试上传触发需要启用总开关和上传通知'
         if self._enabled and any(self._features.values()):
             self._schedule_refresh('StrmFlow 联动初始化',3)
+            self._start_listener()
+
+    def _start_listener(self):
+        if not (self._feature('strmflow_to_mp') or self._feature('scrape_metadata')):
+            return
+        try:
+            url = urllib.parse.urlsplit(self._url)
+            if (url.scheme not in ('http','https') or not url.hostname or url.username or url.password
+                    or url.query or url.fragment or not self._token):
+                return
+        except ValueError:
+            return
+        self._listener = ChangeListener(self._url, self._token, self._on_change)
+        self._listener.thread.start()
+
+    def _on_change(self, listener, revision):
+        with self._lock:
+            if listener is not self._listener or not self._enabled or listener.stopped.is_set():
+                return
+            self._last_event = time.strftime('%m-%d %H:%M:%S')
+            self._schedule_refresh('StrmFlow 收到入库或刮削事件')
+
+    def recover(self):
+        # No network on a healthy idle installation. Compare only local MP data.
+        if not self._enabled:
+            return
+        changed = self._feature('sync_subscriptions') and self._subscription_signature(self._subscriptions()) != self._state.get('subscription_signature')
+        with self._lock:
+            pending = any(self._eligible(event) for event in self._state['outbox'].values())
+            pending = pending or (self._feature('strmflow_to_mp') and self._state.get('pending_acks'))
+        if changed or self._dirty or pending:
+            self._schedule_refresh('StrmFlow 补发未确认事件')
 
     def _schedule_refresh(self, name, delay=1):
         # MP replaces pending jobs with the same ID. Keep the first trigger so
         # a busy RSS subscription stream cannot postpone uploads indefinitely.
         with self._lock:
-            if self._refresh_scheduled:
+            if not self._enabled:
                 return
+            self._dirty=True
+            if self._refresh_scheduled and self._refresh_delay<=delay:
+                return
+            self._refresh_delay=delay
             self._refresh_scheduled=True
-        if not scheduler_sdk.add_plugin_once_job(self.__class__.__name__,'refresh',self.refresh,name,delay_seconds=delay):
-            self._refresh_scheduled=False
-            self._last_error='MP 调度器未接受联动任务，等待下一次定时对账'
+            try:
+                accepted = scheduler_sdk.add_plugin_once_job(
+                    self.__class__.__name__, 'refresh', self.refresh, name, delay_seconds=delay)
+            except Exception:
+                accepted = False
+            if not accepted:
+                self._refresh_scheduled = False
+                self._last_error = 'MP 调度器未接受联动任务，待下一次事件或本地检查时补发'
+
 
     def _feature(self,key):
         """The master switch gates every independent, opt-in feature."""
@@ -108,53 +156,22 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         return []
 
     def get_api(self):
-        """Polling avoids opening an additional callback endpoint in MoviePilot."""
+        """The plugin initiates the event connection. No incoming MP endpoint is required."""
         return []
 
     def get_service(self):
         """Host events do normal exchanges; a pending wait receives cloud changes."""
         if not self._enabled or not any(self._features.values()):
             return []
-        jobs=[{'id':f'{self.__class__.__name__}.Refresh','name':'StrmFlow 低频补偿对账','trigger':CronTrigger(minute='*/30',second=0),'func':self.refresh,'kwargs':{}}]
-        if self._feature('strmflow_to_mp') or self._feature('scrape_metadata'):
-            jobs.append({'id':f'{self.__class__.__name__}.Watch','name':'StrmFlow 入库事件等待','trigger':CronTrigger(second=0),'func':self.wait_for_changes,'kwargs':{}})
-        return jobs
-
-    def wait_for_changes(self):
-        """Hold an authenticated request; only a media event causes an exchange."""
-        if not (self._feature('strmflow_to_mp') or self._feature('scrape_metadata')) or not self._watch_supported or not self._watch_lock.acquire(blocking=False):
-            return
-        try:
-            parsed=urllib.parse.urlsplit(self._url)
-            if parsed.scheme not in ('http','https') or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment or not self._token:
-                return
-            req=urllib.request.Request(self._url+'/api/integrations/moviepilot/wait?'+urllib.parse.urlencode({'revision':self._watch_revision}),headers={'X-StrmFlow-Token':self._token},method='GET')
-            with urllib.request.build_opener(_NoRedirect).open(req,timeout=65) as response:
-                raw=response.read(16385)
-            if len(raw)>16384:
-                raise ValueError('事件响应过大')
-            result=json.loads(raw)
-            if result.get('protocol')!=1 or not isinstance(result.get('revision'),str):
-                raise ValueError('事件协议不匹配')
-            if result.get('changed') and (self._feature('strmflow_to_mp') or self._feature('scrape_metadata')):
-                self._record_communication('主程序入库事件',True,'媒体数据已变化，触发对账')
-                self.refresh()
-            if not self._last_error:
-                self._watch_revision=result['revision']
-        except urllib.error.HTTPError as error:
-            if error.code==404:
-                self._watch_supported=False
-                self._record_communication('事件等待不可用',False,'主程序需更新；暂用每 30 分钟补偿及下载前核对')
-        except Exception:
-            # Network failures do not discard pending facts. Host events and the
-            # low-frequency reconciliation remain independent of this listener.
-            pass
-        finally:
-            self._watch_lock.release()
+        return [{'id': f'{self.__class__.__name__}.Recover', 'name': 'StrmFlow 本地漏报检查',
+                 'trigger': CronTrigger(minute='*/30',second=0), 'func': self.recover, 'kwargs': {}}]
 
     def stop_service(self):
         """Stop accepting work and cancel instance-owned delayed jobs."""
         self._enabled = False
+        if self._listener:
+            self._listener.close()
+            self._listener = None
         scheduler_sdk.remove_plugin_once_job(self.__class__.__name__, 'refresh')
         scheduler_sdk.remove_plugin_once_job(self.__class__.__name__, 'scrape')
 
@@ -239,6 +256,11 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             return '联动失败：配置或响应格式无效，请检查地址、专用密钥和主程序版本'
         return f'联动失败：{type(error).__name__}，请检查 MP 到 StrmFlow 的网络；通知保留重试'
 
+    def _eligible(self, event):
+        return ((self._feature('notify_upload') and (event.get('paths') or event.get('upload_ready')))
+                or (self._feature('mp_to_strmflow') and (event.get('completed') or event.get('downloading')))
+                or (self._feature('sync_subscriptions') and event.get('removed')))
+
     def refresh(self):
         """Send only enabled features; never consume disabled features' queued data."""
         with self._lock:
@@ -248,19 +270,25 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         if not self._exchange_lock.acquire(blocking=False):
             self._schedule_refresh('StrmFlow 等待正在进行的通信',3)
             return
+        failed = False
         try:
             with self._lock:
+                self._dirty=False
                 pending=deepcopy(self._state['outbox'])
-            def eligible(event):
-                return (self._feature('notify_upload') and (event.get('paths') or event.get('upload_ready'))) or (self._feature('mp_to_strmflow') and (event.get('completed') or event.get('downloading'))) or (self._feature('sync_subscriptions') and event.get('removed'))
-            selected=dict(list((key,event) for key,event in pending.items() if eligible(event))[:100])
+            selected=dict(list((key,event) for key,event in pending.items() if self._eligible(event))[:100])
+            self._schedule_scrape()
             if not selected and not self._feature('sync_subscriptions') and not self._feature('strmflow_to_mp'):
                 return
             rows=self._subscriptions() if self._feature('sync_subscriptions') or self._feature('strmflow_to_mp') else []
             payload={}
             if self._feature('sync_subscriptions'):
-                payload['subscriptions']=rows
-                payload['removed']=[event['removed'] for event in selected.values() if event.get('removed')]
+                if self._initial_sync or self._subscription_signature(rows)!=self._state.get('subscription_signature'):
+                    payload['subscriptions']=rows
+                removed=[event['removed'] for event in selected.values() if event.get('removed')]
+                if removed:
+                    payload['removed']=removed
+                if not selected and 'subscriptions' not in payload and not self._feature('strmflow_to_mp'):
+                    return
             if self._feature('strmflow_to_mp'):
                 payload['lookup']=[{'tmdb_id':row['tmdb_id'],'media_type':row['media_type']} for row in rows]
             if self._feature('mp_to_strmflow'):
@@ -293,6 +321,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                 self.save_data('bridge_state',self._state)
             if 'subscriptions' in payload:
                 with self._lock:
+                    self._initial_sync=False
                     self._state['subscription_signature']=self._subscription_signature(payload['subscriptions'])
                     self.save_data('bridge_state',self._state)
             self._apply_progress()
@@ -301,7 +330,6 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             if reason and reason!=self._last_error:
                 logger.warning(reason)
             self._last_error=reason
-            self._schedule_scrape()
             self._last_exchange=time.strftime('%Y-%m-%d %H:%M:%S')
             if (payload.get('upload_ready') or payload.get('paths')) and result.get('upload_accepted',True):
                 self._last_upload_ack=self._last_exchange
@@ -310,6 +338,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                     self.save_data('bridge_state',self._state)
                 logger.info('StrmFlow 已接收上传触发，主程序按绑定目录检查稳定文件')
         except Exception as error:
+            failed=True
             reason=self._error_message(error)
             self._record_communication('通信失败',False,reason)
             if reason!=self._last_error:
@@ -318,12 +347,9 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         finally:
             self._exchange_lock.release()
             with self._lock:
-                pending_upload=any(
-                    (self._feature('notify_upload') and (event.get('paths') or event.get('upload_ready'))) or
-                    (self._feature('mp_to_strmflow') and (event.get('completed') or event.get('downloading'))) or
-                    (self._feature('sync_subscriptions') and event.get('removed'))
-                    for event in self._state['outbox'].values()) or (self._feature('strmflow_to_mp') and bool(self._state.get('pending_acks')))
-            if pending_upload:
+                pending_upload = any(self._eligible(event) for event in self._state['outbox'].values())
+                pending_upload = pending_upload or (self._feature('strmflow_to_mp') and self._state.get('pending_acks'))
+            if pending_upload or failed:
                 delay=min(300,15*(2**min(self._retry_attempts,5)))
                 self._retry_attempts+=1
                 self._schedule_refresh('StrmFlow 未确认事件重试',delay)
@@ -430,10 +456,10 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
     @eventmanager.register(EventType.SubscribeModified)
     def subscription_changed(self, event: Event):
         """Coalesce subscription edits without performing network work on the event thread."""
-        if self._feature('sync_subscriptions'):
+        if self._feature('sync_subscriptions') or self._feature('strmflow_to_mp'):
             signature=self._subscription_signature(self._subscriptions())
             with self._lock:
-                if signature==self._state.get('subscription_signature'):
+                if signature==self._state.get('subscription_signature') and self._feature('sync_subscriptions'):
                     return
             self._schedule_refresh('StrmFlow 订阅同步')
 
@@ -445,17 +471,23 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             self._record_communication('下载前核对等待超时',False,'另一次通信仍在进行，暂未获取最新入库结果')
             return
         try:
-            rows=self._subscriptions()
-            lookup=[{'tmdb_id':row['tmdb_id'],'media_type':row['media_type']} for row in rows]
             key=identity(field(context,'media_info') or field(context,'mediainfo')) if context is not None else None
-            if key and not any(row['tmdb_id']==key[0] and row['media_type']==key[1] for row in lookup):
-                lookup.append({'tmdb_id':key[0],'media_type':key[1]})
-            result=self._request({'lookup':lookup},timeout=3)
+            if key:
+                query={'lookup_only':True,'lookup':[{'tmdb_id':key[0],'media_type':key[1]}]}
+            else:
+                query={'lookup':[{'tmdb_id':row['tmdb_id'],'media_type':row['media_type']} for row in self._subscriptions()]}
+            result=self._request(query,timeout=3)
+            available={(int(row['tmdb_id']),row['media_type']):row for row in result['available']}
+            inflight={(int(row['tmdb_id']),row['media_type']):row for row in result.get('inflight',[])}
+            if key and not result.get('delivery_id'):
+                # Per-title probes must not mark the entire subscription cache as fresh.
+                return download_inventory(available,inflight)
             with self._lock:
-                self._available={(int(row['tmdb_id']),row['media_type']):row for row in result['available']}
-                self._inflight={(int(row['tmdb_id']),row['media_type']):row for row in result.get('inflight',[])}
+                self._available=available
+                self._inflight=inflight
                 self._last_ok=time.monotonic()
             self._ack_inventory(result)
+            return download_inventory(available,inflight)
         except Exception as error:
             self._last_error=self._error_message(error)
             self._record_communication('下载前核对失败',False,self._last_error)
@@ -501,21 +533,26 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             self._record_communication('资源筛选去重',True,f'候选 {len(contexts)} 条，保留 {len(remaining)} 条；剧集包按缺集约束')
             write(data,'updated',True);write(data,'updated_contexts',remaining);write(data,'source','StrmFlow 入库与在途去重')
 
+    @eventmanager.register(ChainEventType.ResourceSubmit)
+    def before_submit(self, event: Event):
+        self.prevent_duplicate_download(event)
+
     @eventmanager.register(ChainEventType.ResourceDownload)
     def prevent_duplicate_download(self,event: Event):
         """Final guard for direct movie/single-episode download paths."""
-        if not self._feature('strmflow_to_mp'):
-            return
-        self._refresh_available(force=True,context=field(event.event_data,'context'))
-        if time.monotonic()-self._last_ok>60:
+        if not self._feature('strmflow_to_mp') or field(event.event_data,'cancel'):
             return
         data=event.event_data
-        if field(data,'cancel'):
+        context=field(data,'context')
+        if context is None or not identity(field(context,'media_info') or field(context,'mediainfo')):
             return
-        if field(data,'context') is None:
-            return
-        with self._lock:
-            item=remaining_context(field(data,'context'),download_inventory(self._available,self._inflight))
+        inventory=self._refresh_available(force=True,context=context)
+        if inventory is None:
+            if time.monotonic()-self._last_ok>60:
+                return
+            with self._lock:
+                inventory=download_inventory(self._available,self._inflight)
+        item=remaining_context(context,inventory,field(data,'episodes'))
         if item is None:
             self._record_communication('拦截重复下载',True,'对应电影/单集已入库或正在由 StrmFlow 获取，跳过本次下载')
             write(data,'cancel',True);write(data,'source','StrmFlow');write(data,'reason','对应资源已入库或 StrmFlow 正在获取')
@@ -637,7 +674,20 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                      style='height:8px', **{'class': 'd-flex rounded-pill overflow-hidden bg-surface-variant'}),
             ])
         overview = node('VRow', [col([card('联动状态', status)], md=5), col([card('通信趋势', trend)], md=7)])
-        page = [summary, overview]
+        stream = self._listener.status if self._listener else ('请检查地址和密钥' if self._feature('strmflow_to_mp') or self._feature('scrape_metadata') else '当前功能无需接收推送')
+        flow = [node('div', text='反向事件 · ' + stream)]
+        if self._last_event:
+            flow.append(node('div', text='最近事件信号 · ' + self._last_event))
+        flow.append(node('div', text='每 30 分钟检查本地漏报，正常空闲时不交换订阅。'))
+        for flag, detail in [
+            ('sync_subscriptions','MP 新增、修改、删除订阅 → 同步到 StrmFlow'),
+            ('notify_upload','MP 整理成功 → 唤醒绑定上传任务，接收回执不代表已上传'),
+            ('mp_to_strmflow','MP 提交下载 → 暂占对应季集，入库成功后才标记完成'),
+            ('strmflow_to_mp','StrmFlow 媒体变化 → 刷新库存，MP 下载前再次核对'),
+            ('scrape_metadata','StrmFlow 提交刮削 → MP 领取任务并回传结果')]:
+            if self._feature(flag):
+                flow.append(node('div', text=detail, **{'class':'mt-2 text-body-2'}))
+        page = [card('事件联动流程', flow), summary, overview]
         if self._last_error:
             page.append(node('VAlert', type='warning', variant='tonal', text=self._last_error, **{'class': 'my-3'}))
 
