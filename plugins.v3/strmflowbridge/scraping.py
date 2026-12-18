@@ -104,8 +104,12 @@ class MoviePilotScrapeMixin:
             return
         from app.sdk import scheduler as scheduler_sdk
         with self._lock:
-            if getattr(self, '_scrape_scheduled', False):
+            # A one-shot job may be accepted but never run after a scheduler
+            # reload. Allow the next event to replace a missed invocation.
+            now = time.monotonic()
+            if getattr(self, '_scrape_scheduled', False) and now < self._scrape_until:
                 return
+            self._scrape_until = now + delay + 10
             self._scrape_scheduled = True
         try:
             accepted = scheduler_sdk.add_plugin_once_job(self.__class__.__name__, 'scrape', self._scrape_tick, 'StrmFlow STRM 刮削', delay_seconds=delay)
@@ -142,6 +146,7 @@ class MoviePilotScrapeMixin:
                 else:
                     # 先让主程序确认任务仍有效，再执行任何写入。
                     self._scrape_http('/result', {'job_id': job_id, 'id': key, 'state': 'running'})
+                    self._record_communication('刮削已接单', True, f"任务 #{job_id} · {item.get('title') or '路径自检'}")
                     try:
                         source_root = self._config.get('sf_scrape_root', '')
                         target_root = self._config.get('mp_scrape_root', '')

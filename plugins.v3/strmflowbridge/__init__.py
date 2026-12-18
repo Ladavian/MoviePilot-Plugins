@@ -33,7 +33,7 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
     plugin_name = 'StrmFlow 联动'
     plugin_desc = '上传通知、订阅联动与逐集去重、共享 STRM 目录刮削（MoviePilot V3）'
     plugin_icon = 'https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/strmflow.png'
-    plugin_version = '1.0.17'
+    plugin_version = '1.0.18'
     plugin_author = 'Ladavian'
     author_url = 'https://github.com/Ladavian'
     plugin_config_prefix = 'strmflowbridge_'
@@ -52,6 +52,8 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
         self._last_event = None
         self._initial_sync = True
         self._scrape_scheduled = False
+        self._scrape_initial = True
+        self._refresh_until = 0
         self._lock = threading.RLock()
         self._exchange_lock = threading.Lock()
         self._scrape_lock = threading.Lock()
@@ -108,7 +110,12 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             if listener is not self._listener or not self._enabled or listener.stopped.is_set():
                 return
             self._last_event = time.strftime('%m-%d %H:%M:%S')
-            self._schedule_refresh('StrmFlow 收到入库或刮削事件')
+            # Scraping must not wait for subscription reconciliation or its lock.
+            if self._feature('scrape_metadata'):
+                self._schedule_scrape()
+                self._scrape_initial = False
+            if self._feature('strmflow_to_mp'):
+                self._schedule_refresh('StrmFlow 收到入库或刮削事件')
 
     def recover(self):
         # No network on a healthy idle installation. Compare only local MP data.
@@ -128,8 +135,9 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
             if not self._enabled:
                 return
             self._dirty=True
-            if self._refresh_scheduled and self._refresh_delay<=delay:
+            if self._refresh_scheduled and self._refresh_delay<=delay and time.monotonic() < self._refresh_until:
                 return
+            self._refresh_until = time.monotonic() + delay + 10
             self._refresh_delay=delay
             self._refresh_scheduled=True
             try:
@@ -286,7 +294,10 @@ class StrmFlowBridge(_PluginBase, MoviePilotScrapeMixin):
                 self._dirty=False
                 pending=deepcopy(self._state['outbox'])
             selected=dict(list((key,event) for key,event in pending.items() if self._eligible(event))[:100])
-            self._schedule_scrape()
+            with self._lock:
+                if self._scrape_initial:
+                    self._schedule_scrape()
+                    self._scrape_initial = False
             if not selected and not self._feature('sync_subscriptions') and not self._feature('strmflow_to_mp'):
                 return
             rows=self._subscriptions() if self._feature('sync_subscriptions') or self._feature('strmflow_to_mp') else []

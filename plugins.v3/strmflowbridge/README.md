@@ -1,6 +1,6 @@
 # StrmFlow × MoviePilot V3
 
-这是 StrmFlow 的 MoviePilot V3 配套插件，使用稳定 SDK、公开订阅 Oper 和公开 SubscribeChain。本插件支持 MoviePilot **V3**，版本 1.0.17。源码位于仓库根目录 `plugins.v3/strmflowbridge`，市场索引为根目录 `package.v3.json`。这是独立公开项目，StrmFlow 主程序继续保存在私有仓库中。仓库不包含任何用户的密钥、站点配置或媒体数据。
+这是 StrmFlow 的 MoviePilot V3 配套插件，使用稳定 SDK、公开订阅 Oper 和公开 SubscribeChain。本插件支持 MoviePilot **V3**，版本 1.0.18。源码位于仓库根目录 `plugins.v3/strmflowbridge`，市场索引为根目录 `package.v3.json`。这是独立公开项目，StrmFlow 主程序继续保存在私有仓库中。仓库不包含任何用户的密钥、站点配置或媒体数据。
 
 使用 StrmFlow 联动协议 v1。插件版本与 StrmFlow 版本分别维护。
 
@@ -94,7 +94,9 @@
 
 下载前同时核对 StrmFlow 已入库与 CloudHub 有效在途资源，避免双方同集重复提交。在途资源仅用于暂时跳过下载，不作为入库结果、不提前完成订阅；失败、取消或到期后解除占用。需要主程序配套更新。
 
-## STRM 刮削（1.0.13）
+## STRM 刮削
+
+从 1.0.18 起，刮削通知直接进入独立调度，无需等待订阅对账。配套主程序在尚未接单时约 15、45、90 秒各补发一次通知，沿用原任务编号。插件数据页出现「刮削已接单」后可按编号核对主程序日志。已经开始执行的任务不会因这些提醒重新创建。
 
 需要同步更新包含 MP 刮削接口的 StrmFlow 主程序，仅升级插件不会开启此功能。
 

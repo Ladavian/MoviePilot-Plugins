@@ -415,3 +415,35 @@ class PresentationTests(unittest.TestCase):
         self.assertIn('1 条上传通知', page)
         self.assertIn('订阅读取失败', page)
         self.assertNotIn('/private/', page)
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        cls = load_plugin()
+        self.plugin = cls()
+        self.plugin.init_plugin({'enabled': True, **dict.fromkeys(cls.FEATURES, False),
+                                 'scrape_metadata': True, 'strmflow_to_mp': True})
+
+    def test_scrape_event_bypasses_blocked_exchange(self):
+        from unittest.mock import Mock
+        p = self.plugin
+        p._listener = Mock()
+        p._listener.stopped.is_set.return_value = False
+        calls = []
+        p._schedule_scrape = lambda: calls.append('scrape')
+        p._schedule_refresh = lambda *_: calls.append('refresh')
+        with p._exchange_lock:
+            p._on_change(p._listener, 'rev1')
+        self.assertEqual(calls, ['scrape', 'refresh'])
+
+    def test_missing_scheduler_callback_can_be_replaced(self):
+        from unittest.mock import patch
+        p = self.plugin
+        with patch.object(sys.modules['app.sdk.scheduler'], 'add_plugin_once_job', return_value=True) as add:
+            with patch('time.monotonic', return_value=100):
+                p._schedule_scrape()
+                p._schedule_scrape()
+                self.assertEqual(add.call_count, 1)
+            with patch('time.monotonic', return_value=116):
+                p._schedule_scrape()
+                self.assertEqual(add.call_count, 2)
