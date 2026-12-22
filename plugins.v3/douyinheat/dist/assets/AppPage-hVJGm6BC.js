@@ -1,1 +1,0 @@
-import{_ as a,a as r,b as t}from"./_plugin-vue_export-helper-C_AgphT1.js";import e from"./Page-DnmsEaYK.js";const o={__name:"AppPage",setup(m){return(_,s)=>(a(),r(e,t(_.$attrs,{full:""}),null,16))}};export{o as default};

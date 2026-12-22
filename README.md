@@ -18,7 +18,7 @@ https://github.com/Ladavian/MoviePilot-Plugins
 
 | 插件 | 功能 | 使用说明 |
 | --- | --- | --- |
-| 影视热度榜 | 抖音公开热搜匹配影视、日周峰值榜与自动订阅，无需密钥 | [安装与配置](plugins.v3/douyinheat/README.md) |
+| 抖音影视榜单 | 影视综实时榜、日榜、周榜、按排名订阅 | [安装与配置](plugins.v3/douyinheat/README.md) |
 | StrmFlow 联动 | 硬链接完成通知、订阅同步、电影与剧集逐集双向去重 | [安装与配置](plugins.v3/strmflowbridge/README.md) |
 
 后续插件会继续加入本列表；插件的具体配置、兼容范围及验证情况见各自说明。
