@@ -8,14 +8,14 @@ from app.sdk.logging import logger
 from app.schemas.types import MediaType
 from app.chain.subscribe import SubscribeChain
 from app.chain.download import DownloadChain
-from .ranking import request, client_token, parse, daily_chart
+from .ranking import topics, collect, charts
 
 
 class DouyinHeat(_PluginBase):
     plugin_name = "影视热度榜"
     plugin_desc = "按抖音电影、电视剧热度筛选并添加 MoviePilot 订阅"
     plugin_icon = "https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/douyinheat.svg"
-    plugin_version = "1.0.2"
+    plugin_version = "1.1.0"
     plugin_author = "Ladavian"
     author_url = "https://github.com/Ladavian"
     plugin_config_prefix = "douyinheat_"
@@ -25,7 +25,10 @@ class DouyinHeat(_PluginBase):
     _cfg = {}
 
     def init_plugin(self, config=None):
-        self._cfg = dict(config or {})
+        self._cfg = {k:v for k,v in (config or {}).items() if k not in ("key", "secret", "day_min")}
+        if config and ("key" in config or "secret" in config or "day_min" in config):
+            self._cfg["auto"] = False
+            self.update_config(self._cfg)
 
     def get_state(self):
         return self._cfg.get("enabled") is True
@@ -39,17 +42,16 @@ class DouyinHeat(_PluginBase):
         return []
 
     def get_form(self):
-        defaults = dict(enabled=False, daily=True, use_day=False, day_min=100000, auto=False, movie=True, tv=True,
-                        movie_min=1000000, tv_min=1000000, hour=1, limit=3, key="", secret="")
+        defaults = dict(enabled=False, daily=True, use_day=False, auto=False, movie=True, tv=True,
+                        movie_min=1000000, tv_min=1000000, hour=1, limit=3)
         fields = []
-        for key, label in (("enabled", "启用插件"), ("daily", "每日刷新"), ("use_day", "按日增热度订阅"), ("day_min", "日增热度下限"), ("auto", "自动订阅"),
+        for key, label in (("enabled", "启用插件"), ("daily", "每小时采集"), ("use_day", "按日榜订阅"), ("auto", "自动订阅"),
                            ("movie", "电影榜"), ("tv", "剧集榜"), ("movie_min", "电影最低热度"),
-                           ("tv_min", "剧集最低热度"), ("limit", "单次新增上限"), ("hour", "执行小时（0–23）"),
-                           ("key", "Client Key"), ("secret", "Client Secret")):
+                           ("tv_min", "剧集最低热度"), ("limit", "单次新增上限"), ("hour", "执行小时（0–23）")):
             props = dict(model=key, label=label)
             switch = isinstance(defaults[key], bool)
             if not switch:
-                props["type"] = "password" if key == "secret" else "text" if key == "key" else "number"
+                props["type"] = "number"
             fields.append(dict(component="VSwitch" if switch else "VTextField", props=props))
         return [dict(component="VForm", content=fields)], {**defaults, **self._cfg}
 
@@ -75,16 +77,22 @@ class DouyinHeat(_PluginBase):
         except (ValueError, TypeError):
             logger.warning("影视热度榜 · 执行小时应为 0 至 23")
             return []
-        return [dict(id="DouyinHeat.daily", name="刷新抖音影视榜",
-                     trigger=CronTrigger(hour=hour, minute=5), func=self.run, kwargs={})]
+        others = ",".join(str(i) for i in range(24) if i != hour)
+        return [dict(id="DouyinHeat.daily", name="影视热榜订阅检查",
+                     trigger=CronTrigger(hour=hour, minute=5), func=self.run, kwargs={}),
+                dict(id="DouyinHeat.sample", name="采集抖音热搜",
+                     trigger=CronTrigger(hour=others, minute=5), func=self.sample, kwargs={})]
+
+    def sample(self):
+        self.run(preview=True, sample_only=True)
 
     def get_api(self):
         return [dict(path="/board", endpoint=self.board, methods=["GET"], auth="bear", response_model=dict, summary="上次榜单"),
                 dict(path="/preview", endpoint=self.preview, methods=["POST"], auth="bear", response_model=dict, summary="仅预览抖音榜单")]
 
     def board(self):
-        result = self.get_data("board") or {"rows": [], "errors": []}
-        return dict(result, enabled=self.get_state(), configured=bool(self._cfg.get("key") and self._cfg.get("secret")),
+        result = self.get_data("public_board") or {"rows": [], "errors": []}
+        return dict(result, enabled=self.get_state(), configured=True,
                     history=self.get_data("history") or [])
 
     def preview(self):
@@ -93,7 +101,7 @@ class DouyinHeat(_PluginBase):
         result = self.run(preview=True)
         return dict(self.board(), errors=result["errors"])
 
-    def run(self, preview=False):
+    def run(self, preview=False, sample_only=False):
         cfg = self._cfg
         if not preview and not self.get_state():
             return
@@ -102,28 +110,27 @@ class DouyinHeat(_PluginBase):
         result = dict(rows=[], day=[], use_day=cfg.get("use_day") is True, errors=[], time=datetime.now().strftime("%Y-%m-%d %H:%M"),
                       preview=preview or cfg.get("auto") is not True)
         try:
-            token = client_token(cfg)
+            data = topics()
+            stamp = data["active_time"]
+            result["source_time"] = stamp
+            cached = self.get_data("public_source") or {}
+            if cached.get("stamp") == stamp:
+                fresh, failures = cached["rows"], 0
+            else:
+                fresh, failures = collect(data)
+                if not failures:
+                    self.save_data("public_source", dict(stamp=stamp, rows=fresh))
+            if failures:
+                result["errors"].append(f"{failures} 条话题的影视信息读取失败")
+            weekly, today, samples = charts(self.get_data("public_samples") or {}, fresh, stamp, cfg)
+            if self._cfg is cfg:
+                self.save_data("public_samples", samples)
             done = self.get_data("added") or []
             limit = min(40, max(1, int(cfg.get("limit", 3))))
             count = 0
-            for kind, code, label in (("movie", 1, "电影"), ("tv", 2, "电视剧")):
-                if not cfg.get(kind, True):
-                    continue
-                try:
-                    data = request(f"/discovery/ent/rank/item/?type={code}", token=token)
-                    rows = parse(data, kind, cfg.get(kind+"_min", 1000000))
-                    key = "daily_" + kind
-                    daily, snapshots = daily_chart(rows, self.get_data(key) or {}, cfg.get("day_min", 100000))
-                    if snapshots and self._cfg is cfg:
-                        self.save_data(key, snapshots)
-                    if not rows:
-                        result["errors"].append(label + "榜暂无数据")
-                except ValueError as e:
-                    result["errors"].append(label + " · " + str(e))
-                    continue
-                except Exception:
-                    result["errors"].append(label + "榜请求失败")
-                    continue
+            for kind in ("movie", "tv"):
+                rows = [r for r in weekly if r["kind"] == kind]
+                daily = [r for r in today if r["kind"] == kind]
                 result["rows"].extend(rows)
                 result["day"].extend(daily)
                 active, inactive = (daily, rows) if result["use_day"] else (rows, daily)
@@ -131,7 +138,9 @@ class DouyinHeat(_PluginBase):
                     if row["status"] == "待识别":
                         row["status"] = "达标 · 仅展示"
                 for row in active:
-                    row["period"] = "日增" if result["use_day"] else "周榜"
+                    row["period"] = "日榜" if result["use_day"] else "周榜"
+                    if sample_only and row["status"] == "待识别":
+                        row["status"] = "达标 · 待检查"
                     if row["status"] != "待识别":
                         continue
                     try:
@@ -145,15 +154,15 @@ class DouyinHeat(_PluginBase):
                         row["status"] = "处理异常"
                         logger.warning(f"影视热度榜 {row['title']} · {type(e).__name__}")
             if not result["rows"] and not result["errors"]:
-                result["errors"].append("请选择榜单")
+                result["errors"].append("当前公开热榜未匹配到所选类型的影视话题")
         except ValueError as e:
             result["errors"].append(str(e))
         except Exception:
-            result["errors"].append("刷新失败，请检查网络和应用配置")
+            result["errors"].append("刷新失败，请检查网络与榜单设置")
         finally:
             try:
                 if self._cfg is cfg:
-                    self.save_data("board", result)
+                    self.save_data("public_board", result)
             finally:
                 self._lock.release()
         logger.info(f"影视热度榜 · {len(result['rows'])} 条 · 新增 {sum(r['status']=='已添加' for r in result['rows'] + result['day'])} · {' '.join(result['errors'])}")

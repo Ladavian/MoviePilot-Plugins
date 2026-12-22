@@ -1,93 +1,99 @@
-"""Douyin open platform weekly entertainment charts."""
+"""Public Douyin topics, with film identities from the public Douban catalogue."""
 import json
-import math
 import re
+from datetime import date, timedelta
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from urllib.error import HTTPError
 
 
-def request(path, form=None, token=None):
-    headers = {"access-token": token} if token else {}
-    req = Request("https://open.douyin.com" + path,
-                  urlencode(form).encode() if form else None, headers)
-    try:
-        with urlopen(req, timeout=12) as response:
-            result = json.load(response)
-    except HTTPError as e:
-        raise ValueError(f"抖音 HTTP {e.code}，请检查应用和榜单权限") from None
-    data = result.get("data") or {}
-    code = data.get("error_code") or result.get("extra", {}).get("error_code") or 0
-    if int(code):
-        raise ValueError(f"抖音错误 {int(code)}，请检查密钥和 discovery.ent 权限")
-    return data
+def fetch(url, referer):
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
+    with urlopen(req, timeout=6) as response:
+        return json.load(response)
 
 
-def client_token(cfg):
-    if not cfg.get("key") or not cfg.get("secret"):
-        raise ValueError("请填写抖音 Client Key 和 Client Secret")
-    data = request("/oauth/client_token/", dict(client_key=cfg["key"],
-                   client_secret=cfg["secret"], grant_type="client_credential"))
-    if not data.get("access_token"):
-        raise ValueError("未获取到应用令牌，请检查抖音凭据")
-    return data["access_token"]
-
-
-def parse(data, kind, threshold):
-    threshold = int(threshold)
-    if threshold < 1:
-        raise ValueError("最低热度必须为正整数")
-    if not isinstance(data.get("list"), list):
-        raise ValueError("榜单返回异常，请检查接口权限")
-    rows = []
-    for item in data["list"][:30]:
+def topics():
+    for url in ("https://aweme.snssdk.com/aweme/v1/hot/search/list/",
+                "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"):
         try:
-            hot = float(item["hot"])
-            title = item["name"].strip()
-            if not title or not math.isfinite(hot) or hot < 0:
+            result = fetch(url, "https://www.douyin.com/")
+            data = result.get("data", result)
+            if data.get("word_list") and data.get("active_time"):
+                date.fromisoformat(data["active_time"][:10])
+                return data
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    raise ValueError("抖音公开热榜暂不可用，请稍后重试")
+
+
+def resolve(word, candidates):
+    matches = {}
+    for item in candidates:
+        title = item.get("title", "").strip()
+        if len(title) < 3 or not word.startswith(title) or not item.get("id"):
+            continue
+        if not re.fullmatch(r"(19|20)\d{2}", str(item.get("year", ""))):
+            continue
+        matches[str(item["id"])] = item
+    if len(matches) != 1:
+        return None
+    item = next(iter(matches.values()))
+    kind = "tv" if int(item.get("episode") or 0) > 0 else "movie"
+    return dict(kind=kind, title=item["title"], year=str(item["year"]),
+                poster=item.get("img") or "", source_id=str(item["id"]), topic=word)
+
+
+def collect(data):
+    rows, failures, queries = [], 0, {}
+    for item in data["word_list"]:
+        word = item.get("word", "").strip().lstrip("#")
+        # Entertainment tags are hints only. Untagged fallback needs explicit film wording.
+        if item.get("sentence_tag") not in (2001, 2002, 2003, 2004) and not re.search(
+                "电影|电视剧|定档|上映|票房|大结局|开播|剧集|收官|热映", word):
+            continue
+        word = re.sub(r"^(电视剧|电影|剧集|网剧|新剧|《)", "", word).lstrip("《")
+        prefix = word[:3]
+        if len(prefix) < 3 or not item.get("hot_value"):
+            continue
+        try:
+            if prefix not in queries:
+                if len(queries) >= 12:
+                    continue
+                queries[prefix] = fetch("https://movie.douban.com/j/subject_suggest?" +
+                                        urlencode({"q": prefix}), "https://movie.douban.com/")
+            row = resolve(word, queries[prefix])
+            if row:
+                rows.append(dict(row, time=data["active_time"], hot=int(item["hot_value"])))
+        except (OSError, ValueError, TypeError, AttributeError):
+            failures += 1
+    return rows, failures
+
+
+def charts(samples, fresh, stamp, cfg):
+    today = date.fromisoformat(stamp[:10])
+    monday = today - timedelta(days=today.weekday())
+    kept = {k: v for k, v in samples.items() if monday.isoformat() <= k <= today.isoformat()}
+    day = kept.setdefault(today.isoformat(), {})
+    for row in fresh:
+        key = row["source_id"]
+        if key not in day or day[key]["hot"] <= row["hot"]:
+            day[key] = row
+    week = {}
+    for entries in kept.values():
+        for key, row in entries.items():
+            if key not in week or row["hot"] >= week[key]["hot"]:
+                week[key] = row
+
+    def render(entries):
+        rows = []
+        for row in entries.values():
+            kind = row["kind"]
+            if not cfg.get(kind, True):
                 continue
-        except (AttributeError, KeyError, ValueError, TypeError):
-            continue
-        year = str(item.get("release_date"))[:4]
-        actors = item.get("actors") or []
-        if isinstance(actors, list):
-            actors = " / ".join(str(a).strip("[]") for a in actors[:3])
-        rows.append(dict(source_id=str(item.get("id") or ""), release=str(item.get("release_date") or ""), actors=str(actors)[:80], kind=kind, title=title, hot=int(hot), threshold=threshold,
-                         year=year if re.fullmatch(r"(19|20)\d\d", year) else "",
-                         poster=str(item.get("poster") or ""), time=data.get("active_time"),
-                         status="未达标" if hot < threshold else "待识别"))
-    if data["list"] and not rows:
-        raise ValueError("未读取到有效热度")
-    return sorted(rows, key=lambda r: -r["hot"])
-
-
-def daily_chart(rows, snapshots, threshold):
-    """Compare only adjacent source dates from the same weekly chart."""
-    from datetime import date, timedelta
-
-    threshold = int(threshold)
-    if threshold < 1:
-        raise ValueError("日增热度必须为正整数")
-    if not rows:
-        return [], snapshots
-    try:
-        day = date.fromisoformat(str(rows[0]["time"])[:10])
-    except ValueError:
-        return [], snapshots
-    today = day.isoformat()
-    if snapshots and today < max(snapshots):
-        return [], snapshots
-    yesterday = (day - timedelta(days=1)).isoformat()
-    previous = snapshots.get(yesterday, {}) if day.weekday() != 0 else {}
-    current, chart = {}, []
-    for item in rows:
-        key = item.get("source_id") or (item["title"] + "|" + item["year"])
-        current[key] = item["hot"]
-        if key not in previous:
-            continue
-        delta = item["hot"] - previous[key]
-        if delta <= 0:
-            continue
-        chart.append(dict(item, weekly=item["hot"], hot=delta, threshold=threshold,
-                          status="待识别" if delta >= threshold else "未达标"))
-    return sorted(chart, key=lambda r: -r["hot"]), {yesterday: previous, today: current}
+            threshold = int(cfg.get(kind + "_min", 1000000))
+            if threshold < 1:
+                raise ValueError("热度下限必须为正整数")
+            rows.append(dict(row, threshold=threshold,
+                             status="待识别" if row["hot"] >= threshold else "未达标"))
+        return sorted(rows, key=lambda r: -r["hot"])
+    return render(week), render(day), kept

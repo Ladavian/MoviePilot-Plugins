@@ -36,10 +36,10 @@ class Chart(unittest.TestCase):
         self.sub.add.return_value = (12, "")
         mod.SubscribeChain.return_value = self.sub
         mod.DownloadChain.return_value.get_no_exists_info.return_value = (False, {})
-        mod.client_token = Mock(return_value="fake")
-        mod.request = Mock(return_value={"list": [
-            dict(name="测试", release_date="2025-01-01", hot=h)
-            for h in ["999999", "1e6", "NaN"]]})
+        mod.topics = Mock(return_value=dict(active_time="2025-01-06 14:00:00"))
+        mod.collect = Mock(return_value=([
+            dict(source_id=str(i), title="测试", year="2025", hot=hot, kind=kind)
+            for i,(hot,kind) in enumerate([(1000000,"movie"),(999999,"movie"),(1000000,"tv")])], 0))
 
     def test_preview(self):
         self.assertEqual([r["status"] for r in self.p.preview()["rows"]], ["符合订阅", "未达标"])
@@ -70,7 +70,7 @@ class Chart(unittest.TestCase):
         self.sub.add.assert_not_called()
 
     def test_bad_identity(self):
-        mod.request.return_value["list"][1]["release_date"] = "2026"
+        mod.collect.return_value[0][0]["year"] = "2026"
         self.assertEqual(self.p.run()["rows"][0]["status"], "类型或年份不符")
         self.sub.add.assert_not_called()
 
@@ -86,7 +86,7 @@ class Chart(unittest.TestCase):
         self.assertFalse(defaults["enabled"])
         self.assertEqual(form[0]["content"][0]["props"]["model"], "enabled")
         self.p.preview()
-        mod.request.assert_not_called()
+        mod.topics.assert_not_called()
 
     def test_history_survives_preview(self):
         self.p.run()
@@ -95,22 +95,25 @@ class Chart(unittest.TestCase):
         self.assertEqual(result["history"][0]["hot"], 1000000)
         self.assertNotIn("secret", result)
 
-    def test_daily_subscription(self):
-        self.p._cfg.update(use_day=True, day_min=100)
-        data = mod.request.return_value
-        data["list"] = [dict(id="123", name="测试", release_date="2025-01-01", hot=100)]
-        data["active_time"] = "2025-01-06 14:00:00"
-        self.assertEqual(self.p.run()["day"], [])
-        self.sub.add.assert_not_called()
-        data["active_time"] = "2025-01-07 14:00:00"
-        data["list"][0]["hot"] = 200
-        self.assertEqual(self.p.run()["day"][0]["status"], "已添加")
-        self.assertEqual(self.p.preview()["day"][0]["hot"], 100)
-        self.sub.add.assert_called_once()
+    def test_peak_and_reset(self):
+        rows = mod.collect.return_value[0]
+        week, day, saved = mod.charts({}, rows, "2025-01-06", {})
+        rows[0] = dict(rows[0], hot=1)
+        week, day, saved = mod.charts(saved, rows[:1], "2025-01-07", {})
+        self.assertEqual(week[0]["hot"], 1000000)
+        self.assertEqual(day[0]["hot"], 1)
+        week, day, saved = mod.charts(saved, [], "2025-01-13", {})
+        self.assertEqual(week, [])
 
-    def test_no_week_reset_or_missing_days(self):
-        daily_chart = mod.daily_chart
-        for day in ("2025-01-06", "2025-01-07"):
-            chart, _ = daily_chart([dict(time=day, source_id="1", hot=300)],
-                                   {"2025-01-05": {"1": 100}}, 100)
-            self.assertFalse(chart)
+    def test_upgrade(self):
+        self.p.update_config = Mock()
+        self.p.init_plugin(dict(enabled=True, key="old", secret="old", auto=True))
+        self.p.update_config.assert_called_once_with(dict(enabled=True, auto=False))
+        self.assertNotIn("secret", self.p.get_form()[1])
+
+    def test_candidates(self):
+        resolve = mod.charts.__globals__["resolve"]
+        item = dict(id=1, title="测试剧集", year="2025", episode="32")
+        self.assertEqual(resolve("测试剧集开播", [item])["kind"], "tv")
+        self.assertIsNone(resolve("测试剧集开播", [item,dict(item,id=2)]))
+        self.assertIsNone(resolve("无关热搜", [item]))

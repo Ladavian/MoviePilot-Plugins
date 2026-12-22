@@ -4,7 +4,6 @@ const props=defineProps(['full','api','pluginId','sourcePluginId'])
 const emit=defineEmits(['switch','close','action'])
 const board=ref({rows:[]}),busy=ref(false),error=ref(''),kind=ref('tv'), history=ref(false)
 const day=ref(false)
-const sourceTime=computed(()=>board.value.rows.find(r=>r.kind===kind.value)?.time)
 const rows=computed(()=>history.value?(board.value.history||[]):(day.value?(board.value.day||[]):board.value.rows).filter(r=>r.kind===kind.value))
 async function load(preview=false){
  busy.value=true
@@ -28,34 +27,33 @@ onMounted(async()=>{
 <template>
 <section class="heat">
  <header>
-  <div><h2>抖音影视热度榜</h2><small>订阅依据 · {{board.use_day?"本地日榜":"周榜"}} {{board.time?' · 最近检查 '+board.time:''}}</small></div>
+  <div><h2>抖音影视热度榜</h2><small>订阅依据 · {{board.use_day?"日榜":"周榜"}} {{board.time?' · 最近检查 '+board.time:''}}</small></div>
   <button v-if="!full" @click="emit('switch')">设置</button>
   <button class="active" :disabled="busy||!board.enabled" @click="load(true)">{{busy?'正在检查…':'刷新预览'}}</button>
  </header>
  <p v-if="error">{{error}} <button @click="load()">重试</button></p>
  <p v-else-if="board.enabled===false">插件未开启，请在插件设置中打开「启用插件」。</p>
- <p v-else-if="board.configured===false">请在插件设置中填写具有 discovery.ent 权限的抖音应用凭据。</p>
  <p v-for="e in board.errors" :key="e">{{e}}</p>
  <nav>
-  <select v-if="!history" v-model="day" aria-label="榜单周期"><option :value="false">周榜</option><option :value="true">本地日榜</option></select>
+  <select v-if="!history" v-model="day" aria-label="榜单周期"><option :value="false">周榜</option><option :value="true">日榜</option></select>
   <button v-for="(name,k) in {tv:'剧集榜',movie:'电影榜'}" :key="k" :class="{active:!history&&k===kind}" @click="kind=k;history=false">{{name}}</button>
   <button :class="{active:history}" @click="history=true">订阅记录</button>
-  <small v-if="rows.length&&!history">{{rows[0].time||''}} · 热度 ≥ {{heat(rows[0].threshold)}} · {{rows.filter(r=>r.hot>=r.threshold).length}} 部达标</small>
+  <small v-if="rows.length&&!history">{{board.source_time||''}} · 热度 ≥ {{heat(rows[0].threshold)}} · {{rows.filter(r=>r.hot>=r.threshold).length}} 部达标</small>
  </nav>
- <small v-if="day&&!history">同周相邻两天的周榜热度增量，仅列正增长。{{sourceTime?'数据截至 '+sourceTime:''}}</small>
+ <small v-if="!history">抖音公开热搜 · {{day?'当日':'本周'}}采集到的单条话题最高热度，非官方影视综合榜。</small>
  <div v-if="rows.length" class="posters">
   <article v-for="(r,i) in rows" :key="r.kind+r.title+i+r.poster">
    <img v-if="r.poster?.startsWith('https://')" :src="r.poster" alt="" loading="lazy" referrerpolicy="no-referrer" @error="$event.target.hidden=true">
-   <div class="badges"><b v-if="!history">{{i+1}}</b><b :title="r.hot.toLocaleString()+' 热度'">🔥 {{(history?r.period==="日增":day)?"+":""}}{{heat(r.hot)}}</b></div>
+   <div class="badges"><b v-if="!history">{{i+1}}</b><b :title="r.hot.toLocaleString()+' 热度'">🔥 {{heat(r.hot)}}</b></div>
    <div class="info">
     <strong>{{r.title}}</strong>
     <small>{{history?r.added:r.release||r.year}}</small>
-    <small v-if="r.actors">{{r.actors}}</small>
+    <small v-if="r.topic" :title="r.topic">{{r.topic}}</small>
     <span :class="{ok:['已添加','符合订阅','已入库','已订阅'].includes(r.status)}">{{r.status}}</span>
    </div>
   </article>
  </div>
- <p v-else-if="!busy&&board.configured&&board.enabled">{{history?'尚无自动订阅记录':day?'暂无可比较的增长数据，首日、跨周或缺少前一天快照时不排名。':'当前榜单暂无资源'}}</p>
+ <p v-else-if="!busy&&board.configured&&board.enabled">{{history?'尚无自动订阅记录':day?'今天尚未采集到该类影视话题。':'当前榜单暂无资源'}}</p>
 </section>
 </template>
 <style scoped>
