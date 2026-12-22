@@ -1,0 +1,1 @@
+import{_ as a,a as r,b as t}from"./_plugin-vue_export-helper-CwF3b-Xt.js";import e from"./Page-CWFHjeJO.js";const o={__name:"AppPage",setup(m){return(_,s)=>(a(),r(e,t(_.$attrs,{full:""}),null,16))}};export{o as default};

@@ -49,10 +49,45 @@ def parse(data, kind, threshold):
         except (AttributeError, KeyError, ValueError, TypeError):
             continue
         year = str(item.get("release_date"))[:4]
-        rows.append(dict(kind=kind, title=title, hot=int(hot), threshold=threshold,
+        actors = item.get("actors") or []
+        if isinstance(actors, list):
+            actors = " / ".join(str(a).strip("[]") for a in actors[:3])
+        rows.append(dict(source_id=str(item.get("id") or ""), release=str(item.get("release_date") or ""), actors=str(actors)[:80], kind=kind, title=title, hot=int(hot), threshold=threshold,
                          year=year if re.fullmatch(r"(19|20)\d\d", year) else "",
                          poster=str(item.get("poster") or ""), time=data.get("active_time"),
                          status="未达标" if hot < threshold else "待识别"))
     if data["list"] and not rows:
         raise ValueError("未读取到有效热度")
     return sorted(rows, key=lambda r: -r["hot"])
+
+
+def daily_chart(rows, snapshots, threshold):
+    """Compare only adjacent source dates from the same weekly chart."""
+    from datetime import date, timedelta
+
+    threshold = int(threshold)
+    if threshold < 1:
+        raise ValueError("日增热度必须为正整数")
+    if not rows:
+        return [], snapshots
+    try:
+        day = date.fromisoformat(str(rows[0]["time"])[:10])
+    except ValueError:
+        return [], snapshots
+    today = day.isoformat()
+    if snapshots and today < max(snapshots):
+        return [], snapshots
+    yesterday = (day - timedelta(days=1)).isoformat()
+    previous = snapshots.get(yesterday, {}) if day.weekday() != 0 else {}
+    current, chart = {}, []
+    for item in rows:
+        key = item.get("source_id") or (item["title"] + "|" + item["year"])
+        current[key] = item["hot"]
+        if key not in previous:
+            continue
+        delta = item["hot"] - previous[key]
+        if delta <= 0:
+            continue
+        chart.append(dict(item, weekly=item["hot"], hot=delta, threshold=threshold,
+                          status="待识别" if delta >= threshold else "未达标"))
+    return sorted(chart, key=lambda r: -r["hot"]), {yesterday: previous, today: current}

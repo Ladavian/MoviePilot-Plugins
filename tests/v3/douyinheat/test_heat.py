@@ -73,3 +73,44 @@ class Chart(unittest.TestCase):
         mod.request.return_value["list"][1]["release_date"] = "2026"
         self.assertEqual(self.p.run()["rows"][0]["status"], "类型或年份不符")
         self.sub.add.assert_not_called()
+
+    def test_sidebar_and_switches(self):
+        self.assertEqual(self.p.get_render_mode(), ("vue", "dist/assets"))
+        self.assertEqual(self.p.get_sidebar_nav()[0]["section"], "discovery")
+        self.p.init_plugin({"enabled": True, "daily": False})
+        self.assertFalse(self.p.get_service())
+        self.assertTrue(self.p.get_sidebar_nav())
+        self.p.stop_service()
+        self.assertFalse(self.p.get_sidebar_nav())
+        form, defaults = self.p.get_form()
+        self.assertFalse(defaults["enabled"])
+        self.assertEqual(form[0]["content"][0]["props"]["model"], "enabled")
+        self.p.preview()
+        mod.request.assert_not_called()
+
+    def test_history_survives_preview(self):
+        self.p.run()
+        result = self.p.preview()
+        self.assertEqual(len(result["history"]), 1)
+        self.assertEqual(result["history"][0]["hot"], 1000000)
+        self.assertNotIn("secret", result)
+
+    def test_daily_subscription(self):
+        self.p._cfg.update(use_day=True, day_min=100)
+        data = mod.request.return_value
+        data["list"] = [dict(id="123", name="测试", release_date="2025-01-01", hot=100)]
+        data["active_time"] = "2025-01-06 14:00:00"
+        self.assertEqual(self.p.run()["day"], [])
+        self.sub.add.assert_not_called()
+        data["active_time"] = "2025-01-07 14:00:00"
+        data["list"][0]["hot"] = 200
+        self.assertEqual(self.p.run()["day"][0]["status"], "已添加")
+        self.assertEqual(self.p.preview()["day"][0]["hot"], 100)
+        self.sub.add.assert_called_once()
+
+    def test_no_week_reset_or_missing_days(self):
+        daily_chart = mod.daily_chart
+        for day in ("2025-01-06", "2025-01-07"):
+            chart, _ = daily_chart([dict(time=day, source_id="1", hot=300)],
+                                   {"2025-01-05": {"1": 100}}, 100)
+            self.assertFalse(chart)

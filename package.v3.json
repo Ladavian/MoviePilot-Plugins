@@ -32,12 +32,14 @@
     "name": "影视热度榜",
     "description": "按抖音电影、电视剧热度筛选并添加 MoviePilot 订阅",
     "labels": "订阅",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "icon": "https://raw.githubusercontent.com/Ladavian/MoviePilot-Plugins/main/icons/douyinheat.svg",
     "author": "Ladavian",
     "level": 1,
     "release": true,
     "history": {
+      "v1.0.2": "新增本地日增热度榜，支持选择按周榜或日增阈值订阅",
+      "v1.0.1": "新增启用开关、发现侧栏、Vue 全页海报榜与订阅记录，补齐配置模型",
       "v1.0.0": "抖音电影与电视剧榜、独立热度门槛、预览和定时订阅、Vue 联邦界面"
     }
   }
